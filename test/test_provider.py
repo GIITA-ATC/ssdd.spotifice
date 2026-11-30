@@ -1,3 +1,4 @@
+import time
 from datetime import datetime
 from pathlib import Path
 from unittest import TestCase
@@ -22,12 +23,14 @@ class FakeRenderI(Spotifice.MediaRender):
 class TestProvider(IceTestCase):
     provider_port = 10000
     provider_identity = 'mediaProvider0'
+    session_timeout = '300'
 
     def setUp(self):
         provider_props = {
             'Spotifice.MediaProviderAdapter.Endpoints': f'tcp -p {self.provider_port}',
             'Spotifice.MediaProvider.Content': str(MEDIA),
             'Spotifice.MediaProvider.UsersFile': str(USERS_FILE),
+            'Spotifice.MediaProvider.SessionTimeoutSecs': self.session_timeout,
             'Spotifice.MediaProvider.Identity': self.provider_identity
         }
         provider_strprx = f'{self.provider_identity}:tcp -p {self.provider_port} -t 500'
@@ -195,6 +198,88 @@ class SessionManagementTests(TestProvider):
             pass
 
         self.assertEqual(len(self.sut.get_all_tracks()), 4)
+
+
+class SessionExpirationTests(TestProvider):
+    'The session is a lease the client must renew to keep'
+
+    session_timeout = '1'
+
+    def setUp(self):
+        super().setUp()
+        self.auth()
+
+    @property
+    def timeout(self):
+        return float(self.session_timeout)
+
+    def wait_expiration(self):
+        'the provider checks periodically, so a whole check period must fit in'
+        time.sleep(self.timeout * 2)
+
+    def renew_until_expiration_time(self, renew):
+        deadline = time.time() + self.timeout * 2
+        while time.time() < deadline:
+            renew()
+            time.sleep(self.timeout / 4)
+
+    def test_is_alive_on_a_fresh_session(self):
+        self.assertTrue(self.stream_mngr.is_alive())
+
+    def test_idle_session_expires(self):
+        self.wait_expiration()
+
+        self.assertRaises(Ice.ObjectNotExistException, self.stream_mngr.get_user_info)
+
+    def test_renew_keeps_the_session_alive(self):
+        self.renew_until_expiration_time(self.stream_mngr.renew)
+
+        self.assertTrue(self.stream_mngr.is_alive())
+
+    def test_streaming_renews_the_session(self):
+        self.stream_mngr.open_stream(identify(MEDIA / '4s.mp3'))
+
+        self.renew_until_expiration_time(lambda: self.stream_mngr.get_chunk(1024))
+
+        self.assertTrue(self.stream_mngr.is_alive())
+
+    def test_is_alive_does_not_renew_the_session(self):
+        try:
+            self.renew_until_expiration_time(self.stream_mngr.is_alive)
+        except Ice.ObjectNotExistException:
+            return
+
+        self.assertRaises(Ice.ObjectNotExistException, self.stream_mngr.get_user_info)
+
+    def test_expired_session_is_not_valid(self):
+        self.wait_expiration()
+
+        self.assertFalse(self.sut.is_valid_session(self.stream_mngr))
+
+
+class ValidSessionTests(TestProvider):
+    def setUp(self):
+        super().setUp()
+        self.auth()
+
+    def test_open_session_is_valid(self):
+        self.assertTrue(self.sut.is_valid_session(self.stream_mngr))
+
+    def test_closed_session_is_not_valid(self):
+        self.stream_mngr.close()
+
+        self.assertFalse(self.sut.is_valid_session(self.stream_mngr))
+
+    def test_unknown_session_is_not_valid(self):
+        unknown = Spotifice.SecureStreamManagerPrx.uncheckedCast(
+            self.client_ic.stringToProxy(
+                f'unknown-session:tcp -p {self.provider_port} -t 500'))
+
+        self.assertFalse(self.sut.is_valid_session(unknown))
+
+    def test_nil_session_is_a_bad_reference(self):
+        with self.assertRaises(Spotifice.BadReference):
+            self.sut.is_valid_session(None)
 
 
 class CredentialsTests(TestCase):

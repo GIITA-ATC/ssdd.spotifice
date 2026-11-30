@@ -5,7 +5,7 @@ from time import sleep
 
 import Ice
 
-Ice.loadSlice('spotifice_v3.ice')
+Ice.loadSlice('spotifice_v4.ice')
 import Spotifice  # type: ignore # noqa: E402
 
 

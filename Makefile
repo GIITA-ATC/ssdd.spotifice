@@ -3,7 +3,7 @@ ACTIVATE := $(if $(wildcard .venv/bin/activate),. .venv/bin/activate &&,)
 
 .PHONY: check-slice test clean distclean
 
-check-slice:  check-spotifice_v3.ice
+check-slice:  check-spotifice_v4.ice
 
 check-%.ice: %.ice
 	slice2html -I /usr/share/ice/slice $<

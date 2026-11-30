@@ -1,3 +1,4 @@
+import time
 from pathlib import Path
 
 import Ice
@@ -68,12 +69,15 @@ class TestRender(IceTestCase):
     provider_identity = 'mediaProvider0'
     render_port = 10001
     render_identity = 'mediaRender0'
+    session_timeout = '300'
+    renew_period = '60'
 
     def setUp(self):
         provider_props = {
             'Spotifice.MediaProviderAdapter.Endpoints': f'tcp -p {self.provider_port}',
             'Spotifice.MediaProvider.Content': str(MEDIA),
             'Spotifice.MediaProvider.UsersFile': str(USERS_FILE),
+            'Spotifice.MediaProvider.SessionTimeoutSecs': self.session_timeout,
             'Spotifice.MediaProvider.Identity': self.provider_identity
         }
         provider_strprx = f'{self.provider_identity}:tcp -p {self.provider_port} -t 500'
@@ -85,6 +89,7 @@ class TestRender(IceTestCase):
 
         render_props = {
             'Spotifice.MediaRenderAdapter.Endpoints': f'tcp -p {self.render_port}',
+            'Spotifice.MediaRender.SessionRenewSecs': self.renew_period,
             'Spotifice.MediaRender.Identity': self.render_identity
         }
         render_strprx = f'{self.render_identity}:tcp -p {self.render_port} -t 500'
@@ -206,3 +211,35 @@ class SecureOperationsTests(TestRender):
         self.assertTrue(
             spy.close_stream_called,
             'MediaRender did not invoke SecureStreamManager.close_stream')
+
+
+class SessionKeeperTests(TestRender):
+    'The bound render must renew the lease of its session on its own'
+
+    session_timeout = '1'
+    renew_period = '0.3'
+
+    def setUp(self):
+        super().setUp()
+        self.stream_mngr = self.authenticate()
+        self.bind()
+
+    def test_bound_render_keeps_its_session_alive(self):
+        time.sleep(float(self.session_timeout) * 2)
+
+        self.assertTrue(self.provider.is_valid_session(self.stream_mngr))
+
+    def test_bound_render_can_play_after_the_expiration_time(self):
+        time.sleep(float(self.session_timeout) * 2)
+
+        self.sut.load_track(identify(MEDIA / '2s.mp3'))
+        self.sut.play()
+
+    def test_render_unbinds_itself_when_its_session_is_gone(self):
+        self.stream_mngr.close()
+        time.sleep(float(self.renew_period) * 3)
+
+        with self.assertRaises(Spotifice.BadReference) as cm:
+            self.sut.play()
+
+        self.assertEqual(cm.exception.reason, 'No MediaProvider bound')

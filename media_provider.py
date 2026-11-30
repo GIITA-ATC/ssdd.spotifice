@@ -20,7 +20,7 @@ from Ice import identityToString as id2str
 import metadata
 from gst_transcoder import GstTranscoder
 
-Ice.loadSlice('spotifice_v3.ice')
+Ice.loadSlice('spotifice_v4.ice')
 import Spotifice  # type: ignore # noqa: E402
 
 logging.basicConfig(level=logging.INFO)
@@ -75,13 +75,43 @@ class StreamedFile:
         return f"<StreamState '{self.track.id}'>"
 
 
+class SessionManager:
+    "Grants sessions for a limited time (lease) the client must renew."
+
+    def __init__(self, adapter, timeout):
+        self.adapter = adapter
+        self.timeout = timeout
+        self.sessions = {}  # session identity -> SecureStreamManagerI
+
+    def add(self, session):
+        self.sessions[session.identity] = session
+        logger.info(f"Open session {id2str(session.identity)} "
+                    f"({len(self.sessions)} active)")
+
+    def get(self, session_id):
+        return self.sessions.get(session_id)
+
+    def remove(self, session_id):
+        self.sessions.pop(session_id, None)
+
+    def check_expired(self):
+        for session in list(self.sessions.values()):
+            if session.is_alive():
+                continue
+
+            logger.info(f"Session expired for user '{session.username}'")
+            session.local_close(self.adapter)
+
+
 class SecureStreamManagerI(Spotifice.SecureStreamManager):
-    def __init__(self, media_server, media_render, username, userdata):
+    def __init__(self, media_server, media_render, username, userdata, timeout):
         self.media_server = media_server
         self.media_render_id = media_render.ice_getIdentity()
         self.active_stream = None
         self.username = username
         self.userdata = userdata
+        self.timeout = timeout
+        self.identity = None  # set when the session is registered
         self.last_active = time.time()
 
     def open_stream(self, track_id, current=None):
@@ -121,20 +151,26 @@ class SecureStreamManagerI(Spotifice.SecureStreamManager):
             created_at=epoch(self.userdata.get('created_at')))
 
     def close(self, current=None):
-        logger.info(f"Closing session for user '{self.username}'")
-        self.close_stream(current)
-        self.media_server.remove_session(current.id)
-        current.adapter.remove(current.id)
+        self.local_close(current.adapter)
 
-    def renew(self):
+    def is_alive(self, current=None):
+        return time.time() - self.last_active <= self.timeout
+
+    def renew(self, current=None):
         self.last_active = time.time()
+
+    def local_close(self, adapter):
+        logger.info(f"Closing session for user '{self.username}'")
+        self.close_stream()
+        self.media_server.session_manager.remove(self.identity)
+        adapter.remove(self.identity)
 
 
 class MediaProviderI(Spotifice.MediaProvider):
-    def __init__(self, media_dir, users_file):
+    def __init__(self, media_dir, users_file, session_manager):
         self.media_dir = Path(media_dir)
         self.tracks = {}  # track_id -> LocalTrack
-        self.sessions = {}  # session identity -> SecureStreamManagerI
+        self.session_manager = session_manager
         self.users = load_users(users_file)
         self.load_media()
 
@@ -195,16 +231,20 @@ class MediaProviderI(Spotifice.MediaProvider):
         return userdata
 
     def create_session(self, media_render, username, userdata, current):
-        session = SecureStreamManagerI(self, media_render, username, userdata)
+        session = SecureStreamManagerI(
+            self, media_render, username, userdata, self.session_manager.timeout)
         proxy = current.adapter.addWithUUID(session)
-        self.sessions[proxy.ice_getIdentity()] = session
-        logger.info(f"Open session {id2str(proxy.ice_getIdentity())} "
-                    f"({len(self.sessions)} active)")
+        session.identity = proxy.ice_getIdentity()
+        self.session_manager.add(session)
 
         return Spotifice.SecureStreamManagerPrx.uncheckedCast(proxy)
 
-    def remove_session(self, session_id):
-        self.sessions.pop(session_id, None)
+    def is_valid_session(self, session, current=None):
+        if session is None:
+            raise Spotifice.BadReference(reason="Nil session reference")
+
+        servant = self.session_manager.get(session.ice_getIdentity())
+        return servant is not None and servant.is_alive()
 
 
 def shutdown_on_interrupt(ic):
@@ -226,15 +266,20 @@ def main(ic):
         'Spotifice.MediaProvider.Content', 'media')
     users_file = properties.getPropertyWithDefault(
         'Spotifice.MediaProvider.UsersFile', 'users.json')
-    servant = MediaProviderI(Path(media_dir), Path(users_file))
+    session_timeout = properties.getPropertyWithDefault(
+        'Spotifice.MediaProvider.SessionTimeoutSecs', '300')
 
     adapter = ic.createObjectAdapter("Spotifice.MediaProviderAdapter")
+    session_manager = SessionManager(adapter, timeout=float(session_timeout))
+    servant = MediaProviderI(Path(media_dir), Path(users_file), session_manager)
+
     proxy = adapter.add(servant, ic.stringToIdentity(identity))
     logger.info(f"MediaProvider: {proxy}")
 
     adapter.activate()
 
     while not ic.isShutdown():
+        session_manager.check_expired()
         sleep(0.5)
 
     logger.info("Server shutdown")
