@@ -13,7 +13,7 @@ from Ice import identityToString as id2str
 
 from gst_player import GstPlayer
 
-Ice.loadSlice(f'-I{Ice.getSliceDir()} spotifice_v0.ice')
+Ice.loadSlice('spotifice_v3.ice')
 import Spotifice  # type: ignore # noqa: E402
 
 logging.basicConfig(level=logging.INFO)
@@ -24,6 +24,7 @@ class MediaRenderI(Spotifice.MediaRender):
     def __init__(self, player):
         self.player = player
         self.provider = None
+        self.stream_manager = None
         self.current_track = None
 
     def ensure_player_stopped(self):
@@ -34,17 +35,25 @@ class MediaRenderI(Spotifice.MediaRender):
         if not self.provider:
             raise Spotifice.BadReference(reason="No MediaProvider bound")
 
+    @staticmethod
+    def ensure_reachable(proxy, name):
+        if proxy is None:
+            raise Spotifice.BadReference(reason=f"Nil {name} reference")
+
+        try:
+            proxy.ice_timeout(500).ice_ping()
+        except Ice.Exception as e:
+            raise Spotifice.BadReference(reason=f"{name} not reachable: {e}")
+
     # --- RenderConnectivity ---
 
-    def bind_media_provider(self, media_provider, current=None):
-        try:
-            proxy = media_provider.ice_timeout(500)
-            proxy.ice_ping()
-        except Ice.ConnectionRefusedException as e:
-            raise Spotifice.BadReference(reason=f"MediaProvider not reachable: {e}")
+    def bind_media_provider(self, provider, secure_stream_manager, current=None):
+        self.ensure_reachable(provider, 'MediaProvider')
+        self.ensure_reachable(secure_stream_manager, 'SecureStreamManager')
 
-        self.provider = media_provider
-        logger.info(f"Bound to MediaProvider '{id2str(media_provider.ice_getIdentity())}'")
+        self.provider = provider
+        self.stream_manager = secure_stream_manager
+        logger.info(f"Bound to MediaProvider '{id2str(provider.ice_getIdentity())}'")
 
     def unbind_media_provider(self, current=None):
         try:
@@ -53,6 +62,7 @@ class MediaRenderI(Spotifice.MediaRender):
             logger.error(f"Unbinding despite stop failure: {e.reason}")
 
         self.provider = None
+        self.stream_manager = None
         logger.info("Unbound MediaProvider")
 
     # --- ContentManager ---
@@ -97,21 +107,21 @@ class MediaRenderI(Spotifice.MediaRender):
         self.ensure_player_stopped()
 
         try:
-            self.provider.open_stream(current.id, self.current_track.id)
-        except Spotifice.BadIdentity as e:
-            logger.error(f"Error starting stream: {e.reason}")
-            raise Spotifice.StreamError(reason="Strean setup failed")
+            self.stream_manager.open_stream(self.current_track.id)
+        except Ice.LocalException as e:
+            logger.error(f"Error starting stream: {e}")
+            raise Spotifice.StreamError(reason="Stream setup failed")
 
         self.player.play(self.chunk_reader(current.id))
         if not self.player.confirm_play_starts():
             raise Spotifice.PlayerError(reason="Failed to confirm playback")
 
     def chunk_reader(self, render_id):
-        provider = self.provider
+        stream_manager = self.stream_manager
 
         def read_chunk(chunk_size):
             try:
-                return provider.get_chunk(render_id, chunk_size)
+                return stream_manager.get_chunk(chunk_size)
             except Spotifice.IOError as e:
                 logger.error(f"Playback of track '{e.item}' aborted: {e.reason}")
             except Ice.Exception as e:
@@ -120,8 +130,8 @@ class MediaRenderI(Spotifice.MediaRender):
         return read_chunk
 
     def stop(self, current=None):
-        if self.provider and current:
-            self.provider.close_stream(current.id)
+        if self.stream_manager and current:
+            self.stream_manager.close_stream()
 
         if not self.player.stop():
             raise Spotifice.PlayerError(reason="Failed to confirm stop")
@@ -139,6 +149,8 @@ def shutdown_on_interrupt(ic):
 
 
 def main(ic, player):
+    shutdown_on_interrupt(ic)
+
     servant = MediaRenderI(player)
 
     properties = ic.getProperties()
@@ -161,5 +173,4 @@ if __name__ == "__main__":
         sys.exit("Usage: media_render.py --Ice.Config=<config-file>")
 
     with Ice.initialize(sys.argv) as communicator, GstPlayer() as player:
-        shutdown_on_interrupt(communicator)
         main(communicator, player)

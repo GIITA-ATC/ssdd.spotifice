@@ -5,8 +5,12 @@ from time import sleep
 
 import Ice
 
-Ice.loadSlice(f'-I{Ice.getSliceDir()} spotifice_v0.ice')
+Ice.loadSlice('spotifice_v3.ice')
 import Spotifice  # type: ignore # noqa: E402
+
+
+USERNAME = 'user'
+PASSWORD = 'secret'
 
 
 def get_proxy(ic, property, cls):
@@ -42,7 +46,11 @@ def main(ic):
     print(f"Requesting info for track {tracks[0].id}")
     print(f"Track title: {tracks[0].title}")
 
-    render.bind_media_provider(provider)
+    stream_manager = provider.authenticate(render, USERNAME, PASSWORD)
+    user_info = stream_manager.get_user_info()
+    print(f"Authenticated as {user_info.fullname} <{user_info.email}>")
+
+    render.bind_media_provider(provider, stream_manager)
     render.stop()
 
     print("Loading track into MediaRender...")

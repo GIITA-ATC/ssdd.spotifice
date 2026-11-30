@@ -1,11 +1,16 @@
 #!/usr/bin/env python3
 
+import hashlib
+import json
 import logging
+import secrets
 import signal
 import sys
 import threading
+import time
 import uuid
 from collections import namedtuple
+from datetime import datetime
 from pathlib import Path
 from time import sleep
 
@@ -15,13 +20,37 @@ from Ice import identityToString as id2str
 import metadata
 from gst_transcoder import GstTranscoder
 
-Ice.loadSlice(f'-I{Ice.getSliceDir()} spotifice_v0.ice')
+Ice.loadSlice('spotifice_v3.ice')
 import Spotifice  # type: ignore # noqa: E402
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("MediaProvider")
 
 LocalTrack = namedtuple('LocalTrack', 'info path')
+
+
+def verify_password(password: str, salt: str, digest: str) -> bool:
+    calc = hashlib.md5((password + salt).encode('utf-8')).hexdigest()
+    return secrets.compare_digest(calc, digest)
+
+
+def load_users(users_file: Path) -> dict:
+    users_file = Path(users_file)
+    if not users_file.is_file():
+        raise FileNotFoundError(f"Users file not found: '{users_file}'")
+
+    with users_file.open(encoding='utf-8') as istream:
+        users = json.load(istream)
+
+    logger.info(f"Load users: {len(users)} entries")
+    return users
+
+
+def epoch(iso_datetime: str) -> int:
+    if not iso_datetime:
+        return 0
+
+    return int(datetime.fromisoformat(iso_datetime.replace('Z', '+00:00')).timestamp())
 
 
 class StreamedFile:
@@ -46,11 +75,67 @@ class StreamedFile:
         return f"<StreamState '{self.track.id}'>"
 
 
+class SecureStreamManagerI(Spotifice.SecureStreamManager):
+    def __init__(self, media_server, media_render, username, userdata):
+        self.media_server = media_server
+        self.media_render_id = media_render.ice_getIdentity()
+        self.active_stream = None
+        self.username = username
+        self.userdata = userdata
+        self.last_active = time.time()
+
+    def open_stream(self, track_id, current=None):
+        self.renew()
+        track = self.media_server.get_track(track_id)
+        self.close_stream(current)
+        self.active_stream = StreamedFile(track.info, track.path)
+        logger.info(f"Open secure stream for track '{track.info.title}'")
+
+    def close_stream(self, current=None):
+        if self.active_stream is not None:
+            self.active_stream.close()
+            logger.info(f"Closed secure stream for track '{self.active_stream.track.title}'")
+            self.active_stream = None
+
+    def get_chunk(self, chunk_size, current=None):
+        self.renew()
+        if self.active_stream is None:
+            raise Spotifice.StreamError(reason="No open stream")
+
+        try:
+            data = self.active_stream.read(chunk_size)
+            if not data:
+                logger.info(f"Track exhausted: '{self.active_stream.track.title}'")
+                self.close_stream(current)
+            return data
+
+        except Exception as e:
+            raise Spotifice.IOError(
+                self.active_stream.track.id, f"Error reading file: {e}")
+
+    def get_user_info(self, current=None):
+        return Spotifice.UserInfo(
+            username=self.username,
+            fullname=self.userdata.get('fullname', ''),
+            email=self.userdata.get('email', ''),
+            created_at=epoch(self.userdata.get('created_at')))
+
+    def close(self, current=None):
+        logger.info(f"Closing session for user '{self.username}'")
+        self.close_stream(current)
+        self.media_server.remove_session(current.id)
+        current.adapter.remove(current.id)
+
+    def renew(self):
+        self.last_active = time.time()
+
+
 class MediaProviderI(Spotifice.MediaProvider):
-    def __init__(self, media_dir):
+    def __init__(self, media_dir, users_file):
         self.media_dir = Path(media_dir)
         self.tracks = {}  # track_id -> LocalTrack
-        self.active_streams = {}  # media_render_id -> StreamedFile
+        self.sessions = {}  # session identity -> SecureStreamManagerI
+        self.users = load_users(users_file)
         self.load_media()
 
     def get_track(self, track_id):
@@ -87,42 +172,39 @@ class MediaProviderI(Spotifice.MediaProvider):
     def get_track_info(self, track_id, current=None):
         return self.get_track(track_id).info
 
-    # ---- StreamManager ----
-    def open_stream(self, render_id, track_id, current=None):
-        str_render_id = id2str(render_id)
-        if not render_id.name:
-            raise Spotifice.BadIdentity(str_render_id, "Invalid render identity")
+    # ---- AuthManager ----
+    def authenticate(self, media_render, username, password, current=None):
+        userdata = self.validate_credentials(username, password)
 
-        track = self.get_track(track_id)
-        self.close_stream(render_id)
-        self.active_streams[str_render_id] = StreamedFile(track.info, track.path)
+        logger.info(f"Authenticate user '{username}' for render "
+                    f"'{id2str(media_render.ice_getIdentity())}'")
 
-        logger.info("Open stream for track '{}' on render '{}'".format(
-            track.info.title, str_render_id))
+        return self.create_session(media_render, username, userdata, current)
 
-    def close_stream(self, render_id, current=None):
-        str_render_id = id2str(render_id)
-        if stream_state := self.active_streams.pop(str_render_id, None):
-            stream_state.close()
-            logger.info(f"Closed stream for render '{str_render_id}'")
+    def validate_credentials(self, username, password):
+        invalid = Spotifice.AuthError(
+            item=username, reason="Invalid username or password")
 
-    def get_chunk(self, render_id, chunk_size, current=None):
-        str_render_id = id2str(render_id)
-        try:
-            streamed_file = self.active_streams[str_render_id]
-        except KeyError:
-            raise Spotifice.StreamError(str_render_id, "No open stream for render")
+        userdata = self.users.get(username)
+        if userdata is None:
+            raise invalid
 
-        try:
-            data = streamed_file.read(chunk_size)
-            if not data:
-                logger.info(f"Track exhausted: '{streamed_file.track.title}'")
-                self.close_stream(render_id, current)
-            return data
+        if not verify_password(password, userdata['salt'], userdata['digest']):
+            raise invalid
 
-        except Exception as e:
-            raise Spotifice.IOError(
-                streamed_file.track.id, f"Error reading file: {e}")
+        return userdata
+
+    def create_session(self, media_render, username, userdata, current):
+        session = SecureStreamManagerI(self, media_render, username, userdata)
+        proxy = current.adapter.addWithUUID(session)
+        self.sessions[proxy.ice_getIdentity()] = session
+        logger.info(f"Open session {id2str(proxy.ice_getIdentity())} "
+                    f"({len(self.sessions)} active)")
+
+        return Spotifice.SecureStreamManagerPrx.uncheckedCast(proxy)
+
+    def remove_session(self, session_id):
+        self.sessions.pop(session_id, None)
 
 
 def shutdown_on_interrupt(ic):
@@ -135,12 +217,16 @@ def shutdown_on_interrupt(ic):
 
 
 def main(ic):
+    shutdown_on_interrupt(ic)
+
     properties = ic.getProperties()
     identity = properties.getPropertyWithDefault(
         'Spotifice.MediaProvider.Identity',  str(uuid.uuid1()))
     media_dir = properties.getPropertyWithDefault(
         'Spotifice.MediaProvider.Content', 'media')
-    servant = MediaProviderI(Path(media_dir))
+    users_file = properties.getPropertyWithDefault(
+        'Spotifice.MediaProvider.UsersFile', 'users.json')
+    servant = MediaProviderI(Path(media_dir), Path(users_file))
 
     adapter = ic.createObjectAdapter("Spotifice.MediaProviderAdapter")
     proxy = adapter.add(servant, ic.stringToIdentity(identity))
@@ -159,5 +245,4 @@ if __name__ == "__main__":
         sys.exit("Usage: media_provider.py --Ice.Config=<config-file>")
 
     with Ice.initialize(sys.argv) as communicator:
-        shutdown_on_interrupt(communicator)
         main(communicator)
