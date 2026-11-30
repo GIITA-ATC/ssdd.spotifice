@@ -16,7 +16,7 @@ from gi.repository import Gst  # type: ignore # noqa: E402
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("GstPlayer")
 
-Gst.init(None)
+Gst.init([])
 
 state_map = {
     Gst.State.NULL: 'STOP',
@@ -75,27 +75,26 @@ class GstPlayer(threading.Thread):
                 break
 
     def dispatch(self, command, args):
-        match command:
-            case Cmd.PLAY:
-                return self.activate_stream()
-            case Cmd.PAUSE:
-                return self.set_pipeline_state(Gst.State.PAUSED)
-            case Cmd.RESUME:
-                return self.set_pipeline_state(Gst.State.PLAYING)
-            case Cmd.STOP | Cmd.SHUTDOWN:
-                self.deactivate_stream()
-                return True
-            case Cmd.EXHAUSTED | Cmd.ABORTED:
-                src, = args
-                if src is not self.appsrc:
-                    logger.debug(f"Ignoring {command.name} from a stale stream")
-                    return False
-                if self.deactivate_stream() and command == Cmd.EXHAUSTED:
-                    threading.Thread(target=self.on_track_exhausted).start()
-                return True
-            case _:
-                logger.warning(f"Unexpected command: {command}")
+        if command == Cmd.PLAY:
+            return self.activate_stream()
+        elif command == Cmd.PAUSE:
+            return self.set_pipeline_state(Gst.State.PAUSED)
+        elif command == Cmd.RESUME:
+            return self.set_pipeline_state(Gst.State.PLAYING)
+        elif command in (Cmd.STOP, Cmd.SHUTDOWN):
+            self.deactivate_stream()
+            return True
+        elif command in (Cmd.EXHAUSTED, Cmd.ABORTED):
+            src, = args
+            if src is not self.appsrc:
+                logger.debug(f"Ignoring {command.name} from a stale stream")
                 return False
+            if self.deactivate_stream() and command == Cmd.EXHAUSTED:
+                threading.Thread(target=self.on_track_exhausted).start()
+            return True
+        else:
+            logger.warning(f"Unexpected command: {command}")
+            return False
 
     def send_command(self, command, *args):
         future = Future()
