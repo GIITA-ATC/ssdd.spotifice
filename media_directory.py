@@ -49,16 +49,15 @@ class MediaDirectoryI(Spotifice.MediaDirectory):
             logger.warning(f"Announce ignored: unreachable server '{key}': {e}")
             return
 
-        match type_id:
-            case '::Spotifice::MediaProvider':
-                inventory = self.providers
-                proxy = Spotifice.MediaProviderPrx.uncheckedCast(proxy)
-            case '::Spotifice::MediaRender':
-                inventory = self.renders
-                proxy = Spotifice.MediaRenderPrx.uncheckedCast(proxy)
-            case _:
-                logger.warning(f"Announce ignored: unknown server type '{type_id}'")
-                return
+        if type_id == '::Spotifice::MediaProvider':
+            inventory = self.providers
+            proxy = Spotifice.MediaProviderPrx.uncheckedCast(proxy)
+        elif type_id == '::Spotifice::MediaRender':
+            inventory = self.renders
+            proxy = Spotifice.MediaRenderPrx.uncheckedCast(proxy)
+        else:
+            logger.warning(f"Announce ignored: unknown server type '{type_id}'")
+            return
 
         if key not in inventory:
             logger.info(f"Server up: {proxy}")
