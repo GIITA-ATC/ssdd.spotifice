@@ -1,7 +1,11 @@
 import logging
+import shutil
 import socket
+import subprocess
+import tempfile
 import time
 from functools import cached_property
+from pathlib import Path
 from threading import Thread
 from unittest import TestCase
 
@@ -38,7 +42,69 @@ class ThreadIceServer:
         self.ic = None
 
 
+class IceStormService:
+    """IceStorm in an IceBox subprocess, with a throwaway database.
+
+    Every test gets a brand new service on its own port, so neither topics nor
+    subscriptions survive from one test to the next.
+    """
+
+    startup_timeout = 10
+
+    def __init__(self, port=None):
+        self.port = port or free_tcp_port()
+        self.dirpath = Path(tempfile.mkdtemp(prefix='icestorm-test-'))
+        self.process = None
+
+    @property
+    def topic_manager_strprx(self):
+        return f'IceStorm/TopicManager:tcp -h 127.0.0.1 -p {self.port}'
+
+    def start(self):
+        self.process = subprocess.Popen(
+            ['icebox', f'--Ice.Config={self.write_config()}'],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        wait_listen_tcp(self.port, self.startup_timeout, self.process)
+        return self
+
+    def write_config(self):
+        database = self.dirpath / 'db'
+        database.mkdir()
+
+        service_config = self.dirpath / 'icestorm.config'
+        service_config.write_text(
+            f'IceStorm.TopicManager.Endpoints = tcp -h 127.0.0.1 -p {self.port}\n'
+            'IceStorm.Publish.Endpoints = tcp -h 127.0.0.1\n'
+            f'IceStorm.LMDB.Path = {database}\n')
+
+        icebox_config = self.dirpath / 'icebox.config'
+        icebox_config.write_text(
+            'IceBox.Service.IceStorm = IceStormService,37:createIceStorm'
+            f' --Ice.Config={service_config}\n')
+
+        return icebox_config
+
+    def stop(self):
+        if self.process is not None:
+            self.process.terminate()
+            self.process.wait(timeout=5)
+            self.process = None
+
+        shutil.rmtree(self.dirpath, ignore_errors=True)
+
+
 class IceTestCase(TestCase):
+    @cached_property
+    def icestorm(self):
+        retval = IceStormService().start()
+        self.addCleanup(retval.stop)
+        return retval
+
+    @cached_property
+    def topic_manager_strprx(self):
+        'the first test that needs a topic starts its own IceStorm'
+        return self.icestorm.topic_manager_strprx
+
     @cached_property
     def ic(self):
         retval = Ice.initialize()
@@ -106,6 +172,27 @@ def assert_listen_tcp(port, server_name=''):
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         result = s.connect_ex(('localhost', port))
         assert result == 0, f"TCP port {port} should be open{server_name}"
+
+
+def free_tcp_port():
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(('127.0.0.1', 0))
+        return s.getsockname()[1]
+
+
+def wait_listen_tcp(port, timeout_secs, process=None, interval_secs=0.1):
+    deadline = time.time() + timeout_secs
+    while time.time() < deadline:
+        if process is not None and process.poll() is not None:
+            raise AssertionError(f"Process died before listening on port {port}")
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            if s.connect_ex(('127.0.0.1', port)) == 0:
+                return
+
+        time.sleep(interval_secs)
+
+    raise AssertionError(f"TCP port {port} is not open after {timeout_secs}s")
 
 
 def assert_not_listen_tcp(port):

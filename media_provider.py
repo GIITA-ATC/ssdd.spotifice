@@ -12,10 +12,11 @@ from time import sleep
 import Ice
 from Ice import identityToString as id2str
 
+import discovery
 import metadata
 from gst_transcoder import GstTranscoder
 
-Ice.loadSlice(f'-I{Ice.getSliceDir()} spotifice_v0.ice')
+Ice.loadSlice(f'-I{Ice.getSliceDir()} spotifice_v6.ice')
 import Spotifice  # type: ignore # noqa: E402
 
 logging.basicConfig(level=logging.INFO)
@@ -90,11 +91,12 @@ class MediaProviderI(Spotifice.MediaProvider):
     # ---- StreamManager ----
     def open_stream(self, render_id, track_id, current=None):
         str_render_id = id2str(render_id)
+        track = self.get_track(track_id)
+
         if not render_id.name:
             raise Spotifice.BadIdentity(str_render_id, "Invalid render identity")
 
-        track = self.get_track(track_id)
-        self.close_stream(render_id)
+        self.close_stream(render_id, current)
         self.active_streams[str_render_id] = StreamedFile(track.info, track.path)
 
         logger.info("Open stream for track '{}' on render '{}'".format(
@@ -135,6 +137,8 @@ def shutdown_on_interrupt(ic):
 
 
 def main(ic):
+    shutdown_on_interrupt(ic)
+
     properties = ic.getProperties()
     identity = properties.getPropertyWithDefault(
         'Spotifice.MediaProvider.Identity',  str(uuid.uuid1()))
@@ -146,10 +150,14 @@ def main(ic):
     proxy = adapter.add(servant, ic.stringToIdentity(identity))
     logger.info(f"MediaProvider: {proxy}")
 
+    announcer = discovery.create_announcer(ic, proxy, Spotifice.AnnounceListenerPrx)
     adapter.activate()
 
     while not ic.isShutdown():
+        announcer.announce_if_due()
         sleep(0.5)
+
+    announcer.leave()
 
     logger.info("Server shutdown")
 
@@ -159,5 +167,4 @@ if __name__ == "__main__":
         sys.exit("Usage: media_provider.py --Ice.Config=<config-file>")
 
     with Ice.initialize(sys.argv) as communicator:
-        shutdown_on_interrupt(communicator)
         main(communicator)
