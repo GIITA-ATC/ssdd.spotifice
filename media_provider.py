@@ -12,16 +12,23 @@ from time import sleep
 import Ice
 from Ice import identityToString as id2str
 
+import icestorm_utils as storm
 import metadata
 from gst_transcoder import GstTranscoder
 
-Ice.loadSlice(f'-I{Ice.getSliceDir()} spotifice_v0.ice')
+Ice.loadSlice(f'-I{Ice.getSliceDir()} spotifice_v5.ice')
 import Spotifice  # type: ignore # noqa: E402
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("MediaProvider")
 
 LocalTrack = namedtuple('LocalTrack', 'info path')
+
+
+def self_proxy(current):
+    'The proxy of the servant that is serving the current invocation'
+    return Spotifice.MediaProviderPrx.uncheckedCast(
+        current.adapter.createProxy(current.id))
 
 
 class StreamedFile:
@@ -87,14 +94,53 @@ class MediaProviderI(Spotifice.MediaProvider):
     def get_track_info(self, track_id, current=None):
         return self.get_track(track_id).info
 
+    # ---- MediaFinder ----
+    def find_track(self, track_id, listener, current=None):
+        """Answers the searches it can satisfy and keeps quiet otherwise.
+
+        The search arrives from the finder topic, so every provider gets it and
+        the requester does not know beforehand which ones will answer.
+        """
+        if track_id not in self.tracks:
+            logger.info(f"Search for track '{track_id}': not here")
+            return
+
+        if not self.is_finder_listener(listener):
+            return
+
+        logger.info(f"Search for track '{track_id}': found, answering listener")
+        try:
+            listener.track_found(self.tracks[track_id].info, self_proxy(current))
+        except Ice.Exception as e:
+            logger.error(f"Could not answer the search: {e}")
+
+    @staticmethod
+    def is_finder_listener(listener):
+        'A listener that cannot be called back makes the search pointless'
+        if listener is None:
+            logger.warning("Search ignored: nil listener")
+            return False
+
+        try:
+            if listener.ice_isA('::Spotifice::MediaFinderListener'):
+                return True
+
+            logger.warning(f"Search ignored: '{id2str(listener.ice_getIdentity())}' "
+                           "is not a MediaFinderListener")
+        except Ice.Exception as e:
+            logger.warning(f"Search ignored: unreachable listener: {e}")
+
+        return False
+
     # ---- StreamManager ----
     def open_stream(self, render_id, track_id, current=None):
         str_render_id = id2str(render_id)
+        track = self.get_track(track_id)
+
         if not render_id.name:
             raise Spotifice.BadIdentity(str_render_id, "Invalid render identity")
 
-        track = self.get_track(track_id)
-        self.close_stream(render_id)
+        self.close_stream(render_id, current)
         self.active_streams[str_render_id] = StreamedFile(track.info, track.path)
 
         logger.info("Open stream for track '{}' on render '{}'".format(
@@ -135,23 +181,58 @@ def shutdown_on_interrupt(ic):
 
 
 def main(ic):
+    shutdown_on_interrupt(ic)
+
     properties = ic.getProperties()
     identity = properties.getPropertyWithDefault(
         'Spotifice.MediaProvider.Identity',  str(uuid.uuid1()))
     media_dir = properties.getPropertyWithDefault(
         'Spotifice.MediaProvider.Content', 'media')
+    finder_topic_name = properties.getPropertyWithDefault(
+        'Spotifice.Finder.TopicName', 'FinderTopic')
     servant = MediaProviderI(Path(media_dir))
 
     adapter = ic.createObjectAdapter("Spotifice.MediaProviderAdapter")
     proxy = adapter.add(servant, ic.stringToIdentity(identity))
     logger.info(f"MediaProvider: {proxy}")
 
+    finder_topic = join_finder_topic(ic, finder_topic_name, proxy)
+
     adapter.activate()
 
     while not ic.isShutdown():
         sleep(0.5)
 
+    if finder_topic:
+        leave_finder_topic(finder_topic, proxy, finder_topic_name)
+
     logger.info("Server shutdown")
+
+
+def join_finder_topic(ic, topic_name, proxy):
+    """Subscribes the provider to the topic where the searches are published.
+
+    Without IceStorm the provider still serves the clients that already know
+    its proxy, so it just goes on with the search service disabled.
+    """
+    if not ic.propertyToProxy('IceStorm.TopicManager.Proxy'):
+        logger.warning("No IceStorm.TopicManager.Proxy: track search disabled")
+        return None
+
+    retval = storm.retrieve_or_create_topic(storm.get_topic_manager(ic), topic_name)
+    storm.subscribe(retval, proxy)
+    logger.info(f"Subscribed to '{topic_name}'")
+
+    return retval
+
+
+def leave_finder_topic(topic, proxy, topic_name):
+    'A dead IceStorm must not get in the way of a clean shutdown'
+    try:
+        storm.unsubscribe(topic, proxy)
+        logger.info(f"Unsubscribed from '{topic_name}'")
+    except Ice.Exception as e:
+        logger.error(f"Could not unsubscribe from '{topic_name}': {e}")
 
 
 if __name__ == "__main__":
@@ -159,5 +240,4 @@ if __name__ == "__main__":
         sys.exit("Usage: media_provider.py --Ice.Config=<config-file>")
 
     with Ice.initialize(sys.argv) as communicator:
-        shutdown_on_interrupt(communicator)
         main(communicator)

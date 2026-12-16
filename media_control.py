@@ -1,12 +1,21 @@
 #!/usr/bin/env python3
 
 import sys
+from collections import namedtuple
+from threading import Event
 from time import sleep
 
 import Ice
+from Ice import identityToString as id2str
 
-Ice.loadSlice(f'-I{Ice.getSliceDir()} spotifice_v0.ice')
+import icestorm_utils as storm
+
+Ice.loadSlice(f'-I{Ice.getSliceDir()} spotifice_v5.ice')
 import Spotifice  # type: ignore # noqa: E402
+
+SEARCH_TIMEOUT = 5
+
+TrackFound = namedtuple('TrackFound', 'track provider')
 
 
 def get_proxy(ic, property, cls):
@@ -26,35 +35,79 @@ def get_proxy(ic, property, cls):
     return object
 
 
+class TrackFinder(Spotifice.MediaFinderListener):
+    """Searches tracks on the finder topic and waits for the answers.
+
+    A search has no explicit end: there is no way to tell how many providers
+    are listening, so it just waits a while and keeps whatever arrives.
+    """
+
+    def __init__(self, finder, timeout=SEARCH_TIMEOUT):
+        self.finder = finder
+        self.timeout = timeout
+        self.proxy = None
+        self.answered = Event()
+        self.found = []
+
+    def search(self, track_id):
+        self.found = []
+        self.answered.clear()
+
+        self.finder.find_track(track_id, self.proxy)
+        self.answered.wait(self.timeout)
+
+        return self.found[0] if self.found else None
+
+    # ---- MediaFinderListener ----
+    def track_found(self, track_info, provider, current=None):
+        print(f"- '{track_info.title}' is at "
+              f"'{id2str(provider.ice_getIdentity())}'")
+
+        self.found.append(TrackFound(track_info, provider))
+        self.answered.set()
+
+
+def create_track_finder(ic, adapter):
+    topic_name = ic.getProperties().getPropertyWithDefault(
+        'Spotifice.Finder.TopicName', 'FinderTopic')
+    topic = storm.retrieve_or_create_topic(storm.get_topic_manager(ic), topic_name)
+
+    retval = TrackFinder(storm.get_topic_publisher(topic, Spotifice.MediaFinderPrx))
+    retval.proxy = Spotifice.MediaFinderListenerPrx.uncheckedCast(
+        adapter.addWithUUID(retval))
+
+    return retval
+
+
 def main(ic):
-    provider = get_proxy(ic, 'Spotifice.MediaProvider.Proxy', Spotifice.MediaProviderPrx)
     render = get_proxy(ic, 'Spotifice.MediaRender.Proxy', Spotifice.MediaRenderPrx)
 
-    print("Fetching all tracks...")
-    tracks = provider.get_all_tracks()
-    for t in tracks:
-        print(f"- {t.title}")
+    adapter = ic.createObjectAdapter('Spotifice.MediaControlAdapter')
+    finder = create_track_finder(ic, adapter)
+    adapter.activate()
 
-    if not tracks:
-        print("No tracks found.")
+    print("Searching for a track nobody has...")
+    if finder.search('unknown-track-id') is None:
+        print("No provider answered, as expected")
+
+    TRACK_ID = '31dea92aa14e4ccd'  # Portal2-01-Science_is_Fun.mp3
+    print(f"Searching for track '{TRACK_ID}'...")
+    found = finder.search(TRACK_ID)
+    if found is None:
+        print("No provider answered the search")
         return
 
-    print(f"Requesting info for track {tracks[0].id}")
-    print(f"Track title: {tracks[0].title}")
-
-    render.bind_media_provider(provider)
+    # the search tells which provider holds the track, so there is no need
+    # to know its proxy beforehand
+    render.bind_media_provider(found.provider)
     render.stop()
 
     print("Loading track into MediaRender...")
-    render.load_track(tracks[0].id)
-    render.play()
-    sleep(5)  # Let it play for 5 seconds
-
-    render.stop()
-    render.load_track(tracks[1].id)
+    render.load_track(found.track.id)
+    print(f"Playing track '{found.track.title}'")
     render.play()
 
-    # track 1 continues playing...
+    # track continues playing...
 
 
 if __name__ == '__main__':
